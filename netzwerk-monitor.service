@@ -1,0 +1,25 @@
+# systemd-Dienst, damit der Netzwerk-Monitor automatisch startet (z. B. auf einem Raspberry Pi).
+#
+# 1. Pfade und Benutzer unten anpassen
+# 2. sudo cp netzwerk-monitor.service /etc/systemd/system/
+# 3. sudo systemctl daemon-reload
+# 4. sudo systemctl enable --now netzwerk-monitor
+#
+# Status:  systemctl status netzwerk-monitor
+# Logs:    journalctl -u netzwerk-monitor -f
+
+[Unit]
+Description=Netzwerk-Monitor mit Telegram-Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/Netzwerk-Monitor
+ExecStart=/usr/bin/python3 /home/pi/Netzwerk-Monitor/netzwerk_monitor.py
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
