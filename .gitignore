@@ -1,4 +1,14 @@
+# Persönliche Einstellungen und Zugangsdaten – niemals hochladen
+config.toml
 zugangsdaten.env
 .env
+
+# Logs
 monitor.log
+monitor.log.*
+
+# Python
 __pycache__/
+*.pyc
+.venv/
+venv/

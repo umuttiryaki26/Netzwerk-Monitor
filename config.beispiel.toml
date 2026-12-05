@@ -1,0 +1,62 @@
+# =============================================================================
+# Netzwerk-Monitor – Konfiguration
+# =============================================================================
+# Kopiere diese Datei nach "config.toml" und passe sie an dein Netzwerk an:
+#
+#     cp config.beispiel.toml config.toml        (Linux/macOS)
+#     copy config.beispiel.toml config.toml      (Windows)
+#
+# Danach prüfen, ob alles stimmt:   python3 netzwerk_monitor.py --einmal
+#
+# Telegram-Token und Chat-ID gehören NICHT hierher, sondern in "zugangsdaten.env".
+# =============================================================================
+
+[allgemein]
+intervall_sekunden = 60        # wie oft alle Geräte geprüft werden (mind. 5)
+fehlversuche_bis_alarm = 3     # Alarm erst nach so vielen Fehlschlägen in Folge (gegen Fehlalarme)
+ping_timeout_sekunden = 2      # Wartezeit auf eine Ping-Antwort
+port_timeout_sekunden = 2      # Wartezeit beim Port-Test
+logdatei = "monitor.log"       # relativ zum Ordner dieser Datei; "" = keine Logdatei
+
+[telegram]
+aktiv = true                   # false = nur loggen, keine Telegram-Nachrichten
+start_stopp_nachricht = true   # Nachricht, wenn der Monitor startet bzw. beendet wird
+befehle = true                 # Bot beantwortet /status, /pruefen, /ping, /stumm ...
+
+
+# -----------------------------------------------------------------------------
+# Geräte
+# -----------------------------------------------------------------------------
+# Für jedes Gerät einen eigenen [[geraet]]-Block anlegen (doppelte Klammern!):
+#
+#   name  = Anzeigename (muss eindeutig sein)
+#   host  = IP-Adresse oder Hostname
+#   ports = optional: TCP-Ports, die zusätzlich offen sein müssen, z. B. [22, 443]
+#   ping  = optional: false, wenn das Gerät Pings blockiert (z. B. Windows-PCs
+#           mit aktiver Firewall). Dann muss mindestens ein Port angegeben sein.
+# -----------------------------------------------------------------------------
+
+[[geraet]]
+name = "Router"
+host = "192.168.178.1"
+ports = [80]
+
+[[geraet]]
+name = "NAS"
+host = "192.168.178.20"
+ports = [22, 445]
+
+[[geraet]]
+name = "Drucker"
+host = "192.168.178.30"
+
+[[geraet]]
+name = "Windows-PC"
+host = "192.168.178.40"
+ping = false
+ports = [3389]
+
+# Prüft die Internetverbindung
+[[geraet]]
+name = "Internet (Cloudflare DNS)"
+host = "1.1.1.1"
