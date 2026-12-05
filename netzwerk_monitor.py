@@ -45,7 +45,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
@@ -198,10 +198,8 @@ def _geraet_auswerten(nummer: int, roh: Any, bekannte_namen: set[str]) -> Geraet
     return Geraet(name=name, host=host.strip(), ports=list(dict.fromkeys(ports)), ping=ping)
 
 
-def konfiguration_auswerten(daten: dict, geraete_pflicht: bool = True) -> Konfiguration:
-    """Prüft die eingelesene Struktur (aus TOML oder JSON) und baut daraus die
-    Konfiguration. Die Desktop-App erlaubt mit geraete_pflicht=False auch eine
-    leere Geräteliste (z. B. beim ersten Start)."""
+def konfiguration_auswerten(daten: dict) -> Konfiguration:
+    """Prüft die eingelesene TOML-Struktur und baut daraus die Konfiguration."""
     _unbekannte_pruefen("Konfiguration", daten, set(ERLAUBTE_SCHLUESSEL))
     allgemein = _tabelle(daten, "allgemein")
     telegram = _tabelle(daten, "telegram")
@@ -209,7 +207,7 @@ def konfiguration_auswerten(daten: dict, geraete_pflicht: bool = True) -> Konfig
     geraete_roh = daten.get("geraet", [])
     if isinstance(geraete_roh, dict):
         raise KonfigFehler("Geräte müssen mit doppelten Klammern angegeben werden: [[geraet]]")
-    if not isinstance(geraete_roh, list) or (geraete_pflicht and not geraete_roh):
+    if not isinstance(geraete_roh, list) or not geraete_roh:
         raise KonfigFehler("Es sind keine Geräte eingetragen. Lege mindestens einen [[geraet]]-Block an.")
 
     namen: set[str] = set()
@@ -393,8 +391,6 @@ class GeraetStatus:
     fehler_in_folge: int = 0
     grund: str = ""
     ausfall_seit: datetime | None = None  # Zeitpunkt des ersten Fehlschlags in Folge
-    online_seit: datetime | None = None   # seit wann das Gerät (wieder) erreichbar ist
-    letzte_pruefung: datetime | None = None
 
 
 @dataclass
@@ -427,37 +423,25 @@ def zeit_text(zeitpunkt: datetime, jetzt: datetime | None = None) -> str:
 
 
 def status_aktualisieren(geraet: Geraet, status: GeraetStatus, ok: bool, grund: str,
-                         jetzt: datetime, schwelle: int, zaehlen: bool = True) -> Meldung | None:
+                         jetzt: datetime, schwelle: int) -> Meldung | None:
     """Wertet ein Prüfergebnis aus. Gibt eine Meldung zurück, wenn sich der
-    gemeldete Zustand ändert (Ausfall bzw. wieder erreichbar).
-
-    Mit zaehlen=False (manuelle Prüfung, z. B. "Jetzt prüfen") wird ein Fehlschlag
-    angezeigt, zählt aber nicht als Fehlversuch – sonst könnte man durch schnelles
-    Klicken einen Alarm auslösen, bevor eine Störung wirklich anhält."""
-    status.letzte_pruefung = jetzt
+    gemeldete Zustand ändert (Ausfall bzw. wieder erreichbar)."""
     if ok:
         meldung = None
         if status.zustand == OFFLINE:
             dauer = dauer_text(jetzt - status.ausfall_seit) if status.ausfall_seit else "unbekannt"
             meldung = Meldung("✅", f"{geraet.bezeichnung} ist wieder erreichbar (Ausfall: {dauer})", False)
         status.zustand, status.fehler_in_folge, status.grund, status.ausfall_seit = ONLINE, 0, "", None
-        if status.online_seit is None:
-            status.online_seit = jetzt
         return meldung
 
+    status.fehler_in_folge += 1
     status.grund = grund
     if status.ausfall_seit is None:
         status.ausfall_seit = jetzt
-    if not zaehlen:
-        if status.zustand != OFFLINE:
-            status.zustand = GESTOERT
-        return None
-    status.fehler_in_folge += 1
     if status.zustand == OFFLINE:
         return None
     if status.fehler_in_folge >= schwelle:
         status.zustand = OFFLINE
-        status.online_seit = None
         return Meldung(
             "🚨",
             f"{geraet.bezeichnung} ist nicht erreichbar: {grund} (seit {zeit_text(status.ausfall_seit, jetzt)})",
@@ -553,11 +537,6 @@ class Telegram:
 
 
 class Monitor:
-    # Mindestabstand zwischen zwei Prüfrunden, auch wenn per aufwecken() sofort
-    # geprüft werden soll – damit schnelles Klicken die Geräte nicht dauernd anpingt.
-    # (Fehlalarme verhindert das nicht nötig: manuelle Runden zählen keine Fehlversuche.)
-    MIN_ABSTAND_SEKUNDEN = 5.0
-
     def __init__(self, konfig: Konfiguration, telegram: Telegram | None = None,
                  pruefer: Callable[[Geraet, float, float], tuple[bool, str]] = geraet_pruefen):
         self.konfig = konfig
@@ -567,109 +546,48 @@ class Monitor:
         self.stopp = threading.Event()
         self.stumm_bis: datetime | None = None
         self.gestartet = datetime.now()
-        self.letzte_runde: datetime | None = None
-        self.naechste_runde: datetime | None = None
-        self.runden_begonnen = 0   # Zähler für Oberflächen ("ist meine angeforderte Runde fertig?")
-        self.runden_beendet = 0
-        # Wird nach jeder Prüfrunde mit den neuen Meldungen aufgerufen (z. B. von der Desktop-App).
-        self.bei_meldungen: Callable[[list[Meldung]], None] | None = None
-        self._status_lock = threading.Lock()   # schützt self.konfig und self.status
+        self._status_lock = threading.Lock()   # schützt self.status
         self._stumm_lock = threading.Lock()    # schützt stumm_bis und _verpasst
         self._verpasst: list[str] = []         # während der Stummschaltung zurückgehaltene Meldungen
-        self._signal = threading.Condition()   # weckt die Hauptschleife (sofort prüfen / stoppen)
-        self._jetzt_pruefen = False
-        # Threads werden erst bei Bedarf gestartet, 32 ist nur die Obergrenze.
-        self._pool = ThreadPoolExecutor(max_workers=32, thread_name_prefix="pruefung")
+        self._pool = ThreadPoolExecutor(
+            max_workers=min(32, len(konfig.geraete)), thread_name_prefix="pruefung"
+        )
 
     # --- Prüfen -------------------------------------------------------------
 
-    def geraet_testen(self, geraet: Geraet, konfig: Konfiguration | None = None) -> tuple[bool, str]:
-        konfig = konfig or self.konfig
+    def geraet_testen(self, geraet: Geraet) -> tuple[bool, str]:
         try:
-            return self.pruefer(geraet, konfig.ping_timeout_sekunden, konfig.port_timeout_sekunden)
+            return self.pruefer(geraet, self.konfig.ping_timeout_sekunden, self.konfig.port_timeout_sekunden)
         except Exception as fehler:  # ein Gerät darf nie die ganze Prüfrunde abbrechen
             log.debug("Prüfung von %s fehlgeschlagen", geraet.bezeichnung, exc_info=True)
             return False, f"Prüfung fehlgeschlagen ({type(fehler).__name__}: {fehler})"
 
-    def alle_testen(self, geraete: list[Geraet] | None = None,
-                    konfig: Konfiguration | None = None) -> list[tuple[bool, str]]:
-        """Prüft Geräte parallel, ohne den gespeicherten Status zu verändern."""
-        konfig = konfig or self.konfig
-        return list(self._pool.map(lambda g: self.geraet_testen(g, konfig),
-                                   konfig.geraete if geraete is None else geraete))
+    def alle_testen(self) -> list[tuple[bool, str]]:
+        """Prüft alle Geräte parallel, ohne den gespeicherten Status zu verändern."""
+        return list(self._pool.map(self.geraet_testen, self.konfig.geraete))
 
-    def pruefrunde(self, manuell: bool = False) -> None:
+    def pruefrunde(self) -> None:
         """Prüft alle Geräte, aktualisiert den Status und verschickt Meldungen.
-        Bei manuell=True (vorgezogene Runde) zählen Fehlschläge nicht als
-        Fehlversuche, nur die regelmäßigen Prüfungen können einen Alarm auslösen."""
-        konfig = self.konfig  # fester Stand für diese Runde, auch wenn sich die Konfiguration ändert
-        ergebnisse = self.alle_testen(konfig.geraete, konfig)
+        Wird nur von der Hauptschleife aufgerufen (nicht vom Bot), damit nur die
+        regelmäßigen Prüfungen zu den Fehlversuchen zählen."""
+        ergebnisse = self.alle_testen()
         jetzt = datetime.now()
-        schwelle = konfig.fehlversuche_bis_alarm
+        schwelle = self.konfig.fehlversuche_bis_alarm
         meldungen: list[Meldung] = []
         with self._status_lock:
-            aktuell = {g.name: g for g in self.konfig.geraete}
-            for geraet, (ok, grund) in zip(konfig.geraete, ergebnisse):
-                if aktuell.get(geraet.name) != geraet:
-                    continue  # Gerät wurde während der Prüfung geändert oder entfernt
+            for geraet, (ok, grund) in zip(self.konfig.geraete, ergebnisse):
                 status = self.status[geraet.name]
-                meldung = status_aktualisieren(geraet, status, ok, grund, jetzt, schwelle, zaehlen=not manuell)
-                if status.zustand == GESTOERT and not manuell:
+                meldung = status_aktualisieren(geraet, status, ok, grund, jetzt, schwelle)
+                if status.zustand == GESTOERT:
                     log.warning("%s: %s [%d/%d]", geraet.bezeichnung, grund, status.fehler_in_folge, schwelle)
                 if meldung:
                     meldungen.append(meldung)
-            self.letzte_runde = jetzt
 
         for meldung in meldungen:
             log.log(logging.ERROR if meldung.ist_ausfall else logging.INFO, meldung.text)
         if meldungen:
             # Fallen mehrere Geräte gleichzeitig aus, kommt nur eine Nachricht.
             self.benachrichtigen("\n".join(f"{m.symbol} {m.text}" for m in meldungen))
-            if self.bei_meldungen is not None:
-                self.bei_meldungen(meldungen)
-
-    def konfiguration_aktualisieren(self, konfig: Konfiguration) -> None:
-        """Übernimmt eine geänderte Konfiguration im laufenden Betrieb. Der Status
-        bleibt für Geräte erhalten, deren Prüfung sich nicht geändert hat (auch
-        wenn sie nur umbenannt wurden); neue oder geänderte starten bei 'unbekannt'."""
-        with self._status_lock:
-            alte = list(self.konfig.geraete)
-            neuer_status: dict[str, GeraetStatus] = {}
-            for geraet in konfig.geraete:
-                treffer = next((g for g in alte if g == geraet), None)  # gleicher Name, gleiche Prüfung
-                if treffer is None:  # umbenannt, aber gleiche Prüfung?
-                    treffer = next((g for g in alte if (g.host, g.ports, g.ping)
-                                    == (geraet.host, geraet.ports, geraet.ping)), None)
-                if treffer is not None:
-                    alte.remove(treffer)
-                    neuer_status[geraet.name] = self.status[treffer.name]
-                else:
-                    neuer_status[geraet.name] = GeraetStatus()
-            self.konfig = konfig
-            self.status = neuer_status
-
-    def status_kopie(self) -> list[tuple[Geraet, GeraetStatus]]:
-        """Thread-sicherer Schnappschuss aller Geräte mit ihrem Status (für Oberflächen)."""
-        with self._status_lock:
-            return [(g, replace(self.status[g.name])) for g in self.konfig.geraete]
-
-    def aufwecken(self) -> int:
-        """Startet die nächste Prüfrunde sofort (frühestens MIN_ABSTAND_SEKUNDEN nach der
-        letzten). Gibt die Nummer der Runde zurück, die die Anfrage erledigt: Sie ist
-        fertig, sobald runden_beendet diese Zahl erreicht."""
-        with self._signal:
-            self._jetzt_pruefen = True
-            self._signal.notify_all()
-            return self.runden_begonnen + 1
-
-    def stoppen(self) -> None:
-        self.stopp.set()
-        with self._signal:
-            self._signal.notify_all()
-
-    def _warten(self, sekunden: float) -> None:
-        with self._signal:
-            self._signal.wait_for(lambda: self._jetzt_pruefen or self.stopp.is_set(), timeout=sekunden)
 
     def laufen(self) -> None:
         """Hauptschleife: prüft im eingestellten Intervall, bis stopp gesetzt wird."""
@@ -679,26 +597,14 @@ class Monitor:
         )
         try:
             while not self.stopp.is_set():
-                # Eine bis jetzt eingegangene Anfrage wird von dieser Runde erledigt
-                # (auch eine, die während der Mindestpause kam – keine Extra-Runde).
-                with self._signal:
-                    manuell, self._jetzt_pruefen = self._jetzt_pruefen, False
-                    self.runden_begonnen += 1
                 beginn = time.monotonic()
                 try:
                     self.ist_stumm()  # beendet eine abgelaufene Stummschaltung (inkl. Nachtrag)
-                    self.pruefrunde(manuell=manuell)
+                    self.pruefrunde()
                 except Exception:  # der Monitor soll wegen eines Fehlers nicht stehen bleiben
                     log.exception("Unerwarteter Fehler in der Prüfrunde")
-                finally:
-                    self.runden_beendet += 1
-                rest = max(1.0, self.konfig.intervall_sekunden - (time.monotonic() - beginn))
-                self.naechste_runde = datetime.now() + timedelta(seconds=rest)
-                self._warten(rest)
-                abstand = self.MIN_ABSTAND_SEKUNDEN - (time.monotonic() - beginn)
-                if abstand > 0 and not self.stopp.is_set():
-                    self.naechste_runde = datetime.now() + timedelta(seconds=abstand)
-                    self.stopp.wait(abstand)
+                rest = self.konfig.intervall_sekunden - (time.monotonic() - beginn)
+                self.stopp.wait(max(1.0, rest))
         finally:
             self.schliessen()
 
@@ -768,8 +674,7 @@ class Monitor:
                 if st.zustand == ONLINE:
                     zeilen.append(f"✅ {geraet.bezeichnung}")
                 elif st.zustand == GESTOERT:
-                    zaehler = f" ({st.fehler_in_folge}/{schwelle})" if st.fehler_in_folge else ""
-                    zeilen.append(f"⚠️ {geraet.bezeichnung} – gestört{zaehler}: {st.grund}")
+                    zeilen.append(f"⚠️ {geraet.bezeichnung} – gestört ({st.fehler_in_folge}/{schwelle}): {st.grund}")
                 elif st.zustand == OFFLINE:
                     seit = st.ausfall_seit or jetzt
                     zeilen.append(
@@ -1150,7 +1055,7 @@ def _ausfuehren(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        monitor.stoppen()
+        monitor.stopp.set()
         monitor.schliessen()
 
     log.info("Monitoring beendet.")
