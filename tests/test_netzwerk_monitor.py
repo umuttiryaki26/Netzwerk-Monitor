@@ -3,6 +3,8 @@
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timedelta
 from unittest import mock
@@ -326,6 +328,25 @@ class PingTest(unittest.TestCase):
                 mock.patch("subprocess.run", return_value=self.lauf(0, antwort)):
             self.assertFalse(nm.ping("10.0.0.1", 2))
 
+    def test_nicht_aufloesbarer_name(self):
+        import socket
+        with mock.patch.object(nm, "ping", return_value=False) as ping, \
+                mock.patch("socket.getaddrinfo", side_effect=socket.gaierror("unbekannt")):
+            ok, grund = nm.geraet_pruefen(nm.Geraet("X", "gibt-es-nicht.invalid"), 1, 1)
+            self.assertFalse(ok)
+            self.assertIn("nicht auflösbar", grund)
+            ping.assert_not_called()  # unbekannter Name: gar nicht erst pingen
+            # IP-Adressen werden nicht aufgelöst – der Grund bleibt der Ping
+            self.assertEqual(nm.geraet_pruefen(nm.Geraet("Y", "10.0.0.1"), 1, 1), (False, "keine Antwort auf Ping"))
+        self.assertTrue(nm.name_aufloesbar("localhost"))
+        self.assertTrue(nm.name_aufloesbar("fe80::1%eth0"))
+
+    def test_haengende_namensaufloesung_hat_zeitlimit(self):
+        with mock.patch("socket.getaddrinfo", side_effect=lambda *a: time.sleep(3)):
+            beginn = time.monotonic()
+            self.assertIsNone(nm.name_aufloesbar("langsam.example", timeout=0.2))
+            self.assertLess(time.monotonic() - beginn, 1)
+
     def test_port_offen_ungueltiger_host(self):
         self.assertFalse(nm.port_offen("nas..local", 22, 0.1))
 
@@ -333,6 +354,147 @@ class PingTest(unittest.TestCase):
         with mock.patch("platform.system", return_value="Linux"), \
                 mock.patch("subprocess.run", return_value=self.lauf(1)):
             self.assertFalse(nm.ping("10.0.0.1", 2))
+
+
+class LaufzeitAenderungTest(unittest.TestCase):
+    """Funktionen, die die Desktop-App braucht: Geräte im laufenden Betrieb ändern,
+    sofort prüfen lassen, sauber stoppen."""
+
+    def setUp(self):
+        self.erreichbar = {}
+        self.aufrufe = []
+        self.konfig = konfig_mit({"name": "A", "host": "10.0.0.1"}, {"name": "B", "host": "10.0.0.2"})
+        self.monitor = nm.Monitor(self.konfig, pruefer=self.pruefer)
+        self.addCleanup(self.monitor.schliessen)
+
+    def pruefer(self, geraet, *_):
+        self.aufrufe.append(geraet.name)
+        return self.erreichbar.get(geraet.name, True), "" if self.erreichbar.get(geraet.name, True) else "kaputt"
+
+    def test_leere_konfiguration_fuer_die_app(self):
+        konfig = nm.konfiguration_auswerten({}, geraete_pflicht=False)
+        self.assertEqual(konfig.geraete, [])
+        monitor = nm.Monitor(konfig)
+        self.addCleanup(monitor.schliessen)
+        monitor.pruefrunde()  # darf ohne Geräte nicht abstürzen
+        self.assertEqual(monitor.status_kopie(), [])
+
+    def test_status_bleibt_fuer_unveraenderte_und_umbenannte_geraete(self):
+        self.monitor.pruefrunde()
+        neu = nm.konfiguration_auswerten({"geraet": [
+            {"name": "A neu", "host": "10.0.0.1"},           # nur umbenannt
+            {"name": "B", "host": "10.0.0.99"},              # Adresse geändert
+            {"name": "C", "host": "10.0.0.3"},               # neu
+        ]})
+        self.monitor.konfiguration_aktualisieren(neu)
+        status = {g.name: s.zustand for g, s in self.monitor.status_kopie()}
+        self.assertEqual(status, {"A neu": nm.ONLINE, "B": nm.UNBEKANNT, "C": nm.UNBEKANNT})
+
+    def test_status_kopie_ist_unabhaengig(self):
+        self.monitor.pruefrunde()
+        kopie = self.monitor.status_kopie()
+        kopie[0][1].zustand = nm.OFFLINE
+        self.assertEqual(self.monitor.status["A"].zustand, nm.ONLINE)
+
+    def test_online_seit_und_letzte_pruefung(self):
+        self.monitor.pruefrunde()
+        status = self.monitor.status["A"]
+        erster_start = status.online_seit
+        self.assertIsNotNone(erster_start)
+        self.assertEqual(status.letzte_pruefung, self.monitor.letzte_runde)
+        self.erreichbar["A"] = False
+        self.monitor.pruefrunde()  # nur gestört: "online seit" bleibt
+        self.assertEqual(status.online_seit, erster_start)
+        for _ in range(3):
+            self.monitor.pruefrunde()
+        self.assertEqual(status.zustand, nm.OFFLINE)
+        self.assertIsNone(status.online_seit)
+
+    def test_aenderung_waehrend_der_pruefung_wird_nicht_vermischt(self):
+        neu = nm.konfiguration_auswerten({"geraet": [{"name": "A", "host": "10.0.0.50"},
+                                                       {"name": "B", "host": "10.0.0.2"}]})
+        def pruefer(geraet, *_):
+            if geraet.name == "A":
+                self.monitor.konfiguration_aktualisieren(neu)  # Nutzer ändert A, während geprüft wird
+            return True, ""
+        self.monitor.pruefer = pruefer
+        self.monitor.pruefrunde()
+        status = {g.name: s.zustand for g, s in self.monitor.status_kopie()}
+        self.assertEqual(status["A"], nm.UNBEKANNT)  # Ergebnis gehörte zur alten Adresse
+        self.assertEqual(status["B"], nm.ONLINE)
+
+    def test_aufwecken_und_stoppen(self):
+        with mock.patch.object(nm.Monitor, "MIN_ABSTAND_SEKUNDEN", 0):
+            self.monitor.konfig = replace_intervall(self.konfig, 3600)
+            thread = threading.Thread(target=self.monitor.laufen, daemon=True)
+            thread.start()
+            self.assertTrue(warten_bis(lambda: self.aufrufe.count("A") == 1))
+            self.monitor.aufwecken()
+            self.assertTrue(warten_bis(lambda: self.aufrufe.count("A") == 2), "aufwecken() hat nicht geprüft")
+            self.monitor.stoppen()
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive(), "stoppen() hat die Schleife nicht beendet")
+
+    def test_manuelle_runde_zaehlt_nicht_als_fehlversuch(self):
+        self.monitor.pruefrunde()
+        self.erreichbar["A"] = False
+        for _ in range(5):
+            self.monitor.pruefrunde(manuell=True)
+        status = self.monitor.status["A"]
+        self.assertEqual((status.zustand, status.fehler_in_folge), (nm.GESTOERT, 0))
+        self.assertIn("gestört: kaputt", self.monitor.statusbericht())  # ohne "(0/3)"
+        for _ in range(3):  # reguläre Runden lösen den Alarm wie gewohnt aus
+            self.monitor.pruefrunde()
+        self.assertEqual(status.zustand, nm.OFFLINE)
+        self.erreichbar["A"] = True
+        self.monitor.pruefrunde(manuell=True)  # Wiederherstellung zählt auch manuell
+        self.assertEqual(status.zustand, nm.ONLINE)
+
+    def test_rundenzaehler_und_keine_extra_runde(self):
+        with mock.patch.object(nm.Monitor, "MIN_ABSTAND_SEKUNDEN", 0.3):
+            self.monitor.konfig = replace_intervall(self.konfig, 3600)
+            thread = threading.Thread(target=self.monitor.laufen, daemon=True)
+            thread.start()
+            self.assertTrue(warten_bis(lambda: self.monitor.runden_beendet == 1))
+            ziel = self.monitor.aufwecken()
+            self.assertEqual(ziel, 2)
+            time.sleep(0.1)  # Anfrage während der Mindestpause
+            self.assertEqual(self.monitor.aufwecken(), 2)  # wird von derselben Runde erledigt
+            self.assertTrue(warten_bis(lambda: self.monitor.runden_beendet >= 2))
+            time.sleep(0.6)
+            self.assertEqual(self.monitor.runden_beendet, 2, "keine zusätzliche Runde")
+            self.monitor.stoppen()
+            thread.join(timeout=2)
+
+    def test_mindestabstand_zwischen_runden(self):
+        with mock.patch.object(nm.Monitor, "MIN_ABSTAND_SEKUNDEN", 0.5):
+            self.monitor.konfig = replace_intervall(self.konfig, 3600)
+            thread = threading.Thread(target=self.monitor.laufen, daemon=True)
+            thread.start()
+            self.assertTrue(warten_bis(lambda: self.aufrufe.count("A") == 1))
+            beginn = time.monotonic()
+            for _ in range(5):
+                self.monitor.aufwecken()
+            self.assertTrue(warten_bis(lambda: self.aufrufe.count("A") == 2))
+            self.assertGreaterEqual(time.monotonic() - beginn, 0.3)
+            time.sleep(0.2)
+            self.assertEqual(self.aufrufe.count("A"), 2, "mehrfaches Aufwecken darf nur eine Runde auslösen")
+            self.monitor.stoppen()
+            thread.join(timeout=2)
+
+
+def replace_intervall(konfig, sekunden):
+    from dataclasses import replace
+    return replace(konfig, intervall_sekunden=sekunden)
+
+
+def warten_bis(bedingung, sekunden=3.0):
+    ende = time.monotonic() + sekunden
+    while time.monotonic() < ende:
+        if bedingung():
+            return True
+        time.sleep(0.01)
+    return bedingung()
 
 
 if __name__ == "__main__":
