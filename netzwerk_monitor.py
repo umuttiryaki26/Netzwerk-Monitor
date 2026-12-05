@@ -335,8 +335,40 @@ def port_offen(host: str, port: int, timeout: float) -> bool:
         return False
 
 
+def name_aufloesbar(host: str, timeout: float = 5.0) -> bool | None:
+    """True für IP-Adressen und auflösbare Hostnamen, False für unbekannte Namen,
+    None, wenn die Namensauflösung länger als `timeout` Sekunden dauert."""
+    try:
+        ipaddress.ip_address(host.partition("%")[0])
+        return True
+    except ValueError:
+        pass
+    ergebnis: list[bool] = []
+
+    def aufloesen() -> None:
+        try:
+            socket.getaddrinfo(host, None)
+            ergebnis.append(True)
+        except (OSError, UnicodeError):
+            ergebnis.append(False)
+
+    # getaddrinfo selbst kennt kein Zeitlimit – daher in einem eigenen Thread
+    thread = threading.Thread(target=aufloesen, daemon=True, name="dns")
+    thread.start()
+    thread.join(timeout)
+    return ergebnis[0] if ergebnis else None
+
+
 def geraet_pruefen(geraet: Geraet, ping_timeout: float, port_timeout: float) -> tuple[bool, str]:
     """Gibt (erreichbar?, Fehlergrund) zurück."""
+    # Hostnamen zuerst auflösen: Ein unbekannter Name ist eine andere Ursache als ein
+    # ausgeschaltetes Gerät. (Ping & Co. würden den Namen sowieso auflösen, dank
+    # Zwischenspeicher des Systems kostet das kaum Zeit.)
+    aufloesbar = name_aufloesbar(geraet.host, timeout=max(ping_timeout, port_timeout) + 3)
+    if aufloesbar is False:
+        return False, "Name nicht auflösbar (Tippfehler oder DNS-Problem?)"
+    if aufloesbar is None:
+        return False, "Namensauflösung antwortet nicht (DNS-Problem?)"
     if geraet.ping and not ping(geraet.host, ping_timeout):
         return False, "keine Antwort auf Ping"
     geschlossen = [p for p in geraet.ports if not port_offen(geraet.host, p, port_timeout)]

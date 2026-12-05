@@ -7,6 +7,10 @@ kannst du jederzeit den Status abfragen.
 Alles, was sich von Netzwerk zu Netzwerk unterscheidet, steht in einer
 Konfigurationsdatei. **Am Skript selbst muss nichts geändert werden.**
 
+> Lieber mit Fenster? Die Desktop-App **Netmon** für Linux, Windows und macOS gibt es im Repository
+> **[Netmon-App](https://github.com/umuttiryaki26/Netmon-App)**. Sie nutzt dieselbe Prüflogik und
+> kann deine `config.toml` importieren.
+
 ## Funktionen
 
 - Prüft Geräte per **Ping** und optional, ob bestimmte **TCP-Ports** offen sind (z. B. SSH, Web, SMB)
@@ -16,6 +20,7 @@ Konfigurationsdatei. **Am Skript selbst muss nichts geändert werden.**
   gleichzeitig aus, kommt nur eine Nachricht
 - **Telegram-Bot** mit Befehlen: Status abfragen, sofort prüfen, einzelne Geräte anpingen, Alarme stummschalten
 - Geräte, die Pings blockieren (z. B. Windows-PCs), können nur über Ports geprüft werden
+- Erkennt **nicht auflösbare Hostnamen** (Tippfehler, DNS-Problem) als eigene Fehlerursache
 - Läuft unter **Linux** (auch Raspberry Pi), **macOS** und **Windows**
 - **Keine zusätzlichen Pakete** nötig – nur die Python-Standardbibliothek
 - Logdatei mit automatischer Rotation (max. ca. 4 MB)

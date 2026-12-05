@@ -3,6 +3,7 @@
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from unittest import mock
@@ -325,6 +326,25 @@ class PingTest(unittest.TestCase):
         with mock.patch("platform.system", return_value="Windows"), \
                 mock.patch("subprocess.run", return_value=self.lauf(0, antwort)):
             self.assertFalse(nm.ping("10.0.0.1", 2))
+
+    def test_nicht_aufloesbarer_name(self):
+        import socket
+        with mock.patch.object(nm, "ping", return_value=False) as ping, \
+                mock.patch("socket.getaddrinfo", side_effect=socket.gaierror("unbekannt")):
+            ok, grund = nm.geraet_pruefen(nm.Geraet("X", "gibt-es-nicht.invalid"), 1, 1)
+            self.assertFalse(ok)
+            self.assertIn("nicht auflösbar", grund)
+            ping.assert_not_called()  # unbekannter Name: gar nicht erst pingen
+            # IP-Adressen werden nicht aufgelöst – der Grund bleibt der Ping
+            self.assertEqual(nm.geraet_pruefen(nm.Geraet("Y", "10.0.0.1"), 1, 1), (False, "keine Antwort auf Ping"))
+        self.assertTrue(nm.name_aufloesbar("localhost"))
+        self.assertTrue(nm.name_aufloesbar("fe80::1%eth0"))
+
+    def test_haengende_namensaufloesung_hat_zeitlimit(self):
+        with mock.patch("socket.getaddrinfo", side_effect=lambda *a: time.sleep(3)):
+            beginn = time.monotonic()
+            self.assertIsNone(nm.name_aufloesbar("langsam.example", timeout=0.2))
+            self.assertLess(time.monotonic() - beginn, 1)
 
     def test_port_offen_ungueltiger_host(self):
         self.assertFalse(nm.port_offen("nas..local", 22, 0.1))
