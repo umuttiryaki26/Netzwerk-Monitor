@@ -1,0 +1,4 @@
+zugangsdaten.env
+.env
+monitor.log
+__pycache__/
